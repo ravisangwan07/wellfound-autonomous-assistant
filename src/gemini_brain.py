@@ -65,11 +65,12 @@ class GeminiBrain:
 
     def evaluate_and_pitch(self, title: str, company: str, location: str, jd_text: str, profile: dict[str, Any]) -> JDEvaluation:
         cand = profile.get("candidate", {})
-        min_score = int(profile.get("limits", {}).get("min_match_score", 75))
+        min_score = int(profile.get("limits", {}).get("min_match_score", 66))
         sys_inst = (
-            "Evaluate a Wellfound startup role for Ravi Sangwan (Python/FastAPI/Django backend + AI/ML, 2.2 yrs exp, "
-            "strong preference for remote, hybrid, freelance, or NCR; open to relocation for strong startups/pay; expected 12 LPA). "
-            f"Set should_apply=true only if match_score >= {min_score} and no dealbreakers ({profile.get('search', {}).get('dealbreakers', [])}). "
+            "Evaluate a Wellfound startup role for Ravi Sangwan (Python/FastAPI/Django/Flask backend + AI/ML/GenAI + Docker/Azure, 2.2 yrs exp, "
+            "prefers remote/hybrid/freelance/NCR, open to relocation for strong startups, expected 12 LPA). "
+            "Score 70-92 for matching Python/Backend/AI-ML/Full-Stack startup roles asking 0-4 yrs; score < 60 for unrelated stacks or 6+ yrs senior-only roles. "
+            f"Set should_apply=true if match_score >= {min_score} and no dealbreakers ({profile.get('search', {}).get('dealbreakers', [])}). "
             "Write a crisp 2-3 sentence founder/hiring-manager pitch_note mentioning relevant real experience (MapleCloud/Reticen8/BITS M.Tech) and GitHub URL."
         )
         prompt = f"Job: {title} at {company} ({location})\n\nJD:\n{jd_text[:5000]}\n\nCandidate:\n{json.dumps({'exp': cand.get('total_experience_years'), 'skills': cand.get('skills'), 'github_url': cand.get('github_url'), 'resume_summary': cand.get('resume_summary')}, indent=2)}"

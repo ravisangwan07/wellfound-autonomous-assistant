@@ -24,6 +24,14 @@ from src.notifier import Notifier
 logger = logging.getLogger("wellfound_worker")
 WELLFOUND_LOGIN_URL = "https://wellfound.com/login"
 WELLFOUND_JOBS_URL = "https://wellfound.com/jobs"
+WELLFOUND_SEARCH_URLS = [
+    "https://wellfound.com/jobs",
+    "https://wellfound.com/role/r/python-developer",
+    "https://wellfound.com/role/r/machine-learning-engineer",
+    "https://wellfound.com/role/r/backend-engineer",
+    "https://wellfound.com/role/r/software-engineer",
+    "https://wellfound.com/role/r/full-stack-engineer",
+]
 DEFAULT_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 
@@ -155,6 +163,62 @@ class WellfoundWorker:
                 except Exception:
                     pass
 
+    def _collect_urls_from_page(
+        self,
+        page: Page,
+        target_url: str,
+        mode: str,
+        seen_urls: set[str],
+    ) -> tuple[list[tuple[str, str]], int]:
+        """Load a Wellfound search/role URL, scroll for lazy results, and collect unseen job URLs."""
+        page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+        human_delay(self.min_delay, self.max_delay)
+        self._check_gate(page)
+
+        for _ in range(3):
+            try:
+                page.mouse.wheel(0, 2200)
+                time.sleep(1.5)
+            except Exception:
+                break
+
+        cards = None
+        for sel in ("[data-test='StartupResult']", "div[class*='styles_component'] a[href*='/jobs/']", "a[href*='/jobs/']"):
+            try:
+                page.wait_for_selector(sel, timeout=7000)
+                loc = page.locator(sel)
+                if loc.count() > 0:
+                    cards = loc
+                    break
+            except PlaywrightTimeoutError:
+                continue
+        if cards is None:
+            return [], 0
+
+        raw_count = cards.count()
+        collected: list[tuple[str, str]] = []
+        for idx in range(min(raw_count, 80)):
+            card = cards.nth(idx)
+            try:
+                link = card if card.evaluate("el => el.tagName === 'A'") else card.locator("a[href*='/jobs/']").first
+                if link.count() == 0:
+                    continue
+                href = (link.get_attribute("href") or "").split("?")[0]
+            except Exception:
+                continue
+            if not href or "/jobs/" not in href:
+                continue
+            if href.startswith("/"):
+                href = f"https://wellfound.com{href}"
+            if href in seen_urls:
+                continue
+            seen_urls.add(href)
+            job_id = hashlib.sha1(href.encode("utf-8")).hexdigest()[:16]
+            if self.db.is_job_seen(job_id, ignore_statuses=() if mode == "dry-run" else ("dry_run",)):
+                continue
+            collected.append((job_id, href))
+        return collected, raw_count
+
     def run(self, mode: str = "dry-run", max_jobs: int | None = None) -> dict[str, Any]:
         assert self.brain is not None
         paused, reason = self.db.is_worker_paused()
@@ -165,52 +229,32 @@ class WellfoundWorker:
         results: list[dict[str, Any]] = []
         evaluated = 0
         applied = 0
+        search_urls: list[str] = self.profile.get("search", {}).get("wellfound_urls") or WELLFOUND_SEARCH_URLS
 
         with sync_playwright() as p:
             ctx = self._launch_context(p, headless=self.headless)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
-                page.goto(WELLFOUND_JOBS_URL, wait_until="domcontentloaded", timeout=45000)
-                human_delay(self.min_delay, self.max_delay)
-                self._check_gate(page)
-
-                cards = None
-                for sel in ("[data-test='StartupResult']", "div[class*='styles_component'] a[href*='/jobs/']", "a[href*='/jobs/']"):
-                    try:
-                        page.wait_for_selector(sel, timeout=7000)
-                        loc = page.locator(sel)
-                        if loc.count() > 0:
-                            cards = loc
-                            break
-                    except PlaywrightTimeoutError:
-                        continue
-                if cards is None:
-                    self._record_selector_failure(f"No Wellfound job listings found at {page.url}")
-                    return {"status": "failed", "evaluated": 0, "applied": 0}
-                self.db.reset_selector_failures()
-
                 seen_urls: set[str] = set()
                 candidate_jobs: list[tuple[str, str]] = []
-                for idx in range(min(cards.count(), 40)):
-                    card = cards.nth(idx)
+                total_raw_cards = 0
+                for target_url in search_urls:
                     try:
-                        link = card if card.evaluate("el => el.tagName === 'A'") else card.locator("a[href*='/jobs/']").first
-                        if link.count() == 0:
-                            continue
-                        href = (link.get_attribute("href") or "").split("?")[0]
-                    except Exception:
-                        continue
-                    if not href or "/jobs/" not in href:
-                        continue
-                    if href.startswith("/"):
-                        href = f"https://wellfound.com{href}"
-                    if href in seen_urls:
-                        continue
-                    seen_urls.add(href)
-                    job_id = hashlib.sha1(href.encode("utf-8")).hexdigest()[:16]
-                    if self.db.is_job_seen(job_id, ignore_statuses=() if mode == "dry-run" else ("dry_run",)):
-                        continue
-                    candidate_jobs.append((job_id, href))
+                        found, raw_cnt = self._collect_urls_from_page(page, target_url, mode, seen_urls)
+                        total_raw_cards += raw_cnt
+                        candidate_jobs.extend(found)
+                        logger.info("Wellfound URL %s yielded %d raw cards (%d unseen).", target_url, raw_cnt, len(found))
+                        if len(candidate_jobs) >= limit * 2:
+                            break
+                    except (SecurityGateTriggered, CircuitBreakerTripped):
+                        raise
+                    except Exception as exc:
+                        logger.warning("Failed collecting Wellfound URL %s: %s", target_url, exc)
+
+                if total_raw_cards == 0:
+                    self._record_selector_failure(f"No Wellfound job listings found across {len(search_urls)} URLs")
+                    return {"status": "failed", "evaluated": 0, "applied": 0}
+                self.db.reset_selector_failures()
 
                 for job_id, href in candidate_jobs:
                     if evaluated >= limit:
@@ -232,6 +276,10 @@ class WellfoundWorker:
                         raise
                     except Exception as exc:
                         logger.warning("Failed loading Wellfound job %s: %s", href, exc)
+                        continue
+
+                    if self._first_visible(page, ["main button:text-is('Applied')", "main button:has-text('Already applied')"], timeout_ms=800) is not None:
+                        self.db.record_job(job_id, title, company, href, "already_applied", "", 0, "Already applied on Wellfound", jd_text, "")
                         continue
 
                     try:
@@ -277,8 +325,10 @@ class WellfoundWorker:
                         human_delay(2.0, 4.0)
                         self.db.record_job(job_id, title, company, href, "applied", "", ev.match_score, ev.reason, jd_text, ev.pitch_note)
                         applied += 1
+                        results.append({"title": title, "company": company, "score": ev.match_score, "status": "applied"})
                     else:
                         self.db.record_job(job_id, title, company, href, "failed", "", ev.match_score, "Submit button not found", jd_text, ev.pitch_note)
+                        results.append({"title": title, "company": company, "score": ev.match_score, "status": "failed"})
 
                 return {"status": "completed", "evaluated": evaluated, "applied": applied, "results": results}
             except (SecurityGateTriggered, CircuitBreakerTripped) as exc:
